@@ -6,8 +6,8 @@
 * @date 2025
 */
 
-#ifndef PMSM_H
-#define PMSM_H
+#ifndef INC_HARDWARE_PMSM_H
+#define INC_HARDWARE_PMSM_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,13 +27,16 @@ typedef enum {
 	PM_STATE_STOP = 1,
 } pm_state_t;
 
-/**
-* @brief Connection mode
-*/
+
 typedef enum {
-    CONNECTION_USB = 0, /*!< USB connection mode */
-    CONNECTION_BLE      /*!< Bluetooth Low Energy connection mode */
-} connection_mode_t;
+    USB_PM_ACTIVE,
+    USB_PM_SUSPENDED,
+    USB_PM_RESUMING
+} usb_pm_state_t;
+
+extern volatile usb_pm_state_t usb_pm_state;
+extern volatile bool usb_remote_wakeup_enabled;
+extern volatile uint32_t usb_suspend_time;
 
 // Constants for timeout values (in milliseconds)
 #define PM_IDLE_TIMEOUT       30000  // 45 seconds before entering LPR mode
@@ -52,10 +55,10 @@ void PM_EnterState(pm_state_t new_state);
 void PM_ConfigureKeyEXTI(bool enable);
 void PM_HandleWakeup(void);
 void PM_Update(void);
-uint8_t PM_GetBatteryLevel(void);
 
-// Low-power clock configuration for different MSI ranges
-//void SystemClock_LowPower_Config(uint8_t msi_range);
+void USB_TriggerRemoteWakeup(void);
+bool USB_IsHostSuspended(void);
+void USB_CheckAndWakeupHost(void);
 
 // External variables
 extern volatile pm_state_t current_pm_state;

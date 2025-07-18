@@ -43,7 +43,7 @@ PCD_HandleTypeDef hpcd_USB_FS;
 void Error_Handler(void);
 
 /* USER CODE BEGIN 0 */
-
+volatile uint8_t usb_suspend_flag = 0;
 /* USER CODE END 0 */
 
 /* USER CODE BEGIN PFP */
@@ -66,21 +66,20 @@ extern void SystemClock_Config(void);
 
 void HAL_PCD_MspInit(PCD_HandleTypeDef* pcdHandle)
 {
-  if(pcdHandle->Instance==USB)
-  {
-  /* USER CODE BEGIN USB_MspInit 0 */
+    if(pcdHandle->Instance==USB)
+    {
+        /* Peripheral clock enable */
+        __HAL_RCC_USB_CLK_ENABLE();
 
-  /* USER CODE END USB_MspInit 0 */
-    /* Peripheral clock enable */
-    __HAL_RCC_USB_CLK_ENABLE();
+        // Enable suspend, resume, and wake-up interrupts
+        pcdHandle->Instance->CNTR |= USB_CNTR_ESOFM;  // Optional: ESOF interrupt for timing
+        pcdHandle->Instance->CNTR |= USB_CNTR_SUSPM;  // Enable suspend interrupt
+        pcdHandle->Instance->CNTR |= USB_CNTR_WKUPM;  // Enable wake-up interrupt
 
-    /* Peripheral interrupt init */
-    HAL_NVIC_SetPriority(USB_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ(USB_IRQn);
-  /* USER CODE BEGIN USB_MspInit 1 */
-
-  /* USER CODE END USB_MspInit 1 */
-  }
+        /* Peripheral interrupt init */
+        HAL_NVIC_SetPriority(USB_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(USB_IRQn);
+    }
 }
 
 void HAL_PCD_MspDeInit(PCD_HandleTypeDef* pcdHandle)
@@ -193,20 +192,34 @@ void HAL_PCD_ResetCallback(PCD_HandleTypeDef *hpcd)
 #if (USE_HAL_PCD_REGISTER_CALLBACKS == 1U)
 static void PCD_SuspendCallback(PCD_HandleTypeDef *hpcd)
 #else
+#endif
 void HAL_PCD_SuspendCallback(PCD_HandleTypeDef *hpcd)
-#endif /* USE_HAL_PCD_REGISTER_CALLBACKS */
 {
-  /* Inform USB library that core enters in suspend Mode. */
-  USBD_LL_Suspend((USBD_HandleTypeDef*)hpcd->pData);
-  /* Enter in STOP mode. */
-  /* USER CODE BEGIN 2 */
-  //PM_HandleUSBSuspend();
-  if (hpcd->Init.low_power_enable)
-  {
-    /* Set SLEEPDEEP bit and SleepOnExit of Cortex System Control Register. */
-    SCB->SCR |= (uint32_t)((uint32_t)(SCB_SCR_SLEEPDEEP_Msk | SCB_SCR_SLEEPONEXIT_Msk));
-  }
-  /* USER CODE END 2 */
+    /* Inform USB library that core enters in suspend Mode. */
+    USBD_LL_Suspend((USBD_HandleTypeDef*)hpcd->pData);
+
+    // Update our power management state
+    usb_pm_state = USB_PM_SUSPENDED;
+    usb_suspend_time = HAL_GetTick();
+
+    LOG_INFO("USB: Host suspended device");
+
+    // Enter USB suspend mode immediately
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    // Activate USB suspend mode
+    hpcd->Instance->CNTR |= USB_CNTR_FSUSP;
+
+    // Enable low-power mode for USB PHY
+    hpcd->Instance->CNTR |= USB_CNTR_LPMODE;
+
+    __set_PRIMASK(primask);
+
+    // Set flag for power management system
+    if (hpcd->Init.low_power_enable) {
+        usb_suspend_flag = 1;
+    }
 }
 
 /**
@@ -218,19 +231,41 @@ void HAL_PCD_SuspendCallback(PCD_HandleTypeDef *hpcd)
 #if (USE_HAL_PCD_REGISTER_CALLBACKS == 1U)
 static void PCD_ResumeCallback(PCD_HandleTypeDef *hpcd)
 #else
+#endif
 void HAL_PCD_ResumeCallback(PCD_HandleTypeDef *hpcd)
-#endif /* USE_HAL_PCD_REGISTER_CALLBACKS */
 {
-  /* USER CODE BEGIN 3 */
-  //PM_HandleUSBResume();
-  if (hpcd->Init.low_power_enable)
-  {
-    /* Reset SLEEPDEEP bit of Cortex System Control Register. */
-    SCB->SCR &= (uint32_t)~((uint32_t)(SCB_SCR_SLEEPDEEP_Msk | SCB_SCR_SLEEPONEXIT_Msk));
-    SystemClockConfig_Resume();
-  }
-  /* USER CODE END 3 */
-  USBD_LL_Resume((USBD_HandleTypeDef*)hpcd->pData);
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    // Update state first
+    usb_pm_state = USB_PM_ACTIVE;
+
+    // Clear suspend mode in USB peripheral
+    hpcd->Instance->CNTR &= ~USB_CNTR_FSUSP;
+    hpcd->Instance->CNTR &= ~USB_CNTR_LPMODE;
+
+    // Verify resume signal validity (noise filtering)
+    uint16_t fnr = hpcd->Instance->FNR;
+    if ((fnr & USB_FNR_RXDP) && !(fnr & USB_FNR_RXDM)) {
+        LOG_INFO("USB: Valid resume signal detected");
+    } else {
+        LOG_WARNING("USB: Invalid resume signal - possible noise");
+    }
+
+    __set_PRIMASK(primask);
+
+    // Restore system clock if needed
+    if (hpcd->Init.low_power_enable) {
+        SystemClock_Config();
+    }
+
+    // Clear suspend flag
+    usb_suspend_flag = 0;
+
+    /* Resume USB library operations */
+    USBD_LL_Resume((USBD_HandleTypeDef*)hpcd->pData);
+
+    LOG_INFO("USB: Host resumed device");
 }
 
 /**
@@ -311,13 +346,18 @@ USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev)
   hpcd_USB_FS.Init.dev_endpoints = 8;
   hpcd_USB_FS.Init.speed = PCD_SPEED_FULL;
   hpcd_USB_FS.Init.phy_itface = PCD_PHY_EMBEDDED;
-  hpcd_USB_FS.Init.low_power_enable = DISABLE;
+  hpcd_USB_FS.Init.low_power_enable = ENABLE;
   hpcd_USB_FS.Init.lpm_enable = DISABLE;
   hpcd_USB_FS.Init.battery_charging_enable = DISABLE;
   if (HAL_PCD_Init(&hpcd_USB_FS) != HAL_OK)
   {
     Error_Handler( );
   }
+
+  // Initialize USB power management state
+  usb_pm_state = USB_PM_ACTIVE;
+  usb_remote_wakeup_enabled = true; // Enable remote wake-up by default
+  usb_suspend_time = 0;
 
 #if (USE_HAL_PCD_REGISTER_CALLBACKS == 1U)
   /* Register USB PCD CallBacks */
@@ -615,10 +655,6 @@ void USBD_static_free(void *p)
   *         enable HSI, PLL and select PLL as system clock source.
   * @retval None
   */
-static void SystemClockConfig_Resume(void)
-{
-  SystemClock_Config();
-}
 /* USER CODE END 5 */
 
 /**

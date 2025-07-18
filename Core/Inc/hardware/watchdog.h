@@ -6,8 +6,8 @@
 * Modified: May 11, 2025
 */
 
-#ifndef WATCHDOG_H_
-#define WATCHDOG_H_
+#ifndef INC_HARDWARE_WATCHDOG_H_
+#define INC_HARDWARE_WATCHDOG_H_
 
 #include "main.h"
 #include "logger.h"

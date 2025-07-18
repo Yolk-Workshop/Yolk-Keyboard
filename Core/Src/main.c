@@ -11,13 +11,13 @@
 #include <stdatomic.h>
 #include "bm71_config.h"
 #include "config_ui.h"
+#include "keyboard_bms.h"
 
 /* Private function prototypes -----------------------------------------------*/
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_USART2_UART_Init(void);
-static void MX_TIM2_Init(void);
 static void Init_TIM3(void);
 static void Init_TIM21(void);
 static void initWatchdog(void);
@@ -46,10 +46,9 @@ UART_HandleTypeDef huart2;
 I2C_HandleTypeDef hi2c1;
 I2C_HandleTypeDef hi2c2;
 DMA_HandleTypeDef hdma_usart2_tx;
-//XXX DMA_HandleTypeDef hdma_lpuart1_rx;
-//XXX DMA_HandleTypeDef hdma_lpuart1_tx;
 
 
+extern keyboard_bms_t g_bms;
 extern USBD_HandleTypeDef hUsbDeviceFS;
 extern uint8_t dma_rx_buffer[128];
 extern volatile connection_mode_t g_connection_mode;
@@ -68,15 +67,22 @@ void logger_output(const char *message);
 int main(void)
 {
 	System_Init_Sequence();
-
 	while (1)
 	{
-		//check_connection();
-		//if(switch_state == MODE_SWITCH_IN_PROGRESS) continue; XXX
 
-		Backlight_Processes();
-		KB_HID_Processes();
-		BLE_Process();
+		if(g_effect.config.lpm_backlight_off == false)
+		{
+			check_connection();
+			if(switch_state == MODE_SWITCH_IN_PROGRESS) continue;
+
+			keyboard_bms_update(&g_bms, HAL_GetTick());
+			Backlight_Processes();
+			process_slider_volume();
+			touch_haptic_system_update();
+			KB_HID_Processes();
+			BLE_Process();
+		}
+
 		PM_Update();
 	}
 }
@@ -151,16 +157,13 @@ static void System_Init_Sequence(void){
 	MX_USART2_UART_Init();
 	LOG_INFO("System Reset");
 	LOG_INFO("Core System Hardware Initialised");
-
 	MX_I2C2_Init();
 	LOG_INFO("I2C Peripheral Initialised");
-
 	/* Initialize Keyboard Hardware */
 	initKeyboard();
 	resetRows();
 
 	/* Initialize Timers */
-	MX_TIM2_Init();
 	Init_TIM21();
 	Init_TIM3();
 	LOG_INFO("TIMER 2, 3 & 21 Initialised");
@@ -175,23 +178,36 @@ static void System_Init_Sequence(void){
 
 	Backlight_Init();
 	config_ui_init();
+
+	if (!touch_haptic_system_init()) {
+	    LOG_ERROR("Touch haptic system failed to initialize");
+	}
+
+	if (prox_init() == PROX_OK){
+		LOG_INFO("Proximity sensor ready!");
+		//prox_diagnose_calibration_issues();
+		prox_enter_deep_sleep();
+	}
+
+	if (!keyboard_bms_init(&g_bms, 2000)) {
+		LOG_ERROR("BMS initialization failed");
+	} else {
+		LOG_INFO("BMS initialized successfully");
+		keyboard_bms_set_update_interval(&g_bms, 5000);
+	}
+
 	if (Effects_Init() != EFFECT_ERROR_NONE) {
 		LOG_ERROR("Effects system initialization failed");
 	} else {
 		LOG_INFO("Effects system initialized");
-
-		// Start beautiful power-on fade effect
 		Effects_StartupSequence(NULL);
 		LOG_INFO("Power-on fade effect started");
 	}
 
 	PM_Init();
 	/* Initialize USB and Bluetooth */
-	if (g_connection_mode == CONNECTION_BLE) {
-		initBluetooth();
-	}
-	else {
-		MX_USB_DEVICE_Init();
+	if (auto_switch_init() == CONNECTION_BLE) {
+	    g_bm70.hid_state.battery_level = keyboard_bms_get_soc(&g_bms);
 	}
 
 	initWatchdog();
@@ -352,49 +368,6 @@ static void Init_TIM3(void)
 	NVIC_EnableIRQ(TIM3_IRQn);
 }
 
-static void MX_TIM2_Init(void)
-{
-	TIM_MasterConfigTypeDef sMasterConfig =
-	{ 0 };
-	TIM_OC_InitTypeDef sConfigOC =
-	{ 0 };
-
-	htim2.Instance = TIM2;
-	htim2.Init.Prescaler = 0;
-	htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-	htim2.Init.Period = 65535;
-	htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-	htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-
-	if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
-	{
-		Error_Handler();
-	}
-
-	sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-	sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-	if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
-	{
-		Error_Handler();
-	}
-
-	sConfigOC.OCMode = TIM_OCMODE_PWM1;
-	sConfigOC.Pulse = 0;
-	sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-	sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-
-	if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-	{
-		Error_Handler();
-	}
-	if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
-	{
-		Error_Handler();
-	}
-
-	HAL_TIM_MspPostInit(&htim2);
-}
-
 /* UART/USART Initialization Functions -------------------------------------*/
 void MX_LPUART1_UART_Init(void)
 {
@@ -439,7 +412,7 @@ static void MX_USART2_UART_Init(void)
 static void MX_I2C2_Init(void)
 {
 	hi2c2.Instance = I2C2;
-	hi2c2.Init.Timing = 0x00B07CB4;
+	hi2c2.Init.Timing = 0x0060112F;
 	hi2c2.Init.OwnAddress1 = 0;
 	hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
 	hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
@@ -526,7 +499,7 @@ static void MX_GPIO_Init(void)
 	/* Interrupt Pins */
 	GPIO_InitStruct.Pin = TOUCH_INT_Pin | BMS_ALERT_Pin;
 	GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
-	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	GPIO_InitStruct.Pull = GPIO_PULLUP;
 	HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
 	GPIO_InitStruct.Pin = PROX_SENSE_INT_Pin;
@@ -614,8 +587,8 @@ static void MX_GPIO_Init(void)
 	HAL_GPIO_Init(BATT_STAT_Port, &GPIO_InitStruct);
 
 	GPIO_InitStruct.Pin = BATT_CHRG_EN_Pin;
-	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+	GPIO_InitStruct.Pull = GPIO_PULLUP;
 	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
 	HAL_GPIO_Init(BATT_CHRG_EN_GPIO_Port, &GPIO_InitStruct);
 
@@ -640,8 +613,7 @@ static void MX_GPIO_Init(void)
 	HAL_GPIO_Init(HAPTIC_PWM_EN_GPIO_Port, &GPIO_InitStruct);
 
 	/* Interrupt Priorities (disabled initially) */
-	NVIC_SetPriority(EXTI0_1_IRQn, 5);
-	NVIC_SetPriority(EXTI4_15_IRQn, 5);
+	NVIC_SetPriority(EXTI0_1_IRQn, 3);
 
 	/* Set unused pins to analog */
 	GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;

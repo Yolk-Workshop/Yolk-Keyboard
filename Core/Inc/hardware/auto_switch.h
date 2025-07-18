@@ -12,8 +12,8 @@
 #include <stdbool.h>
 #include "stm32l0xx.h"
 #include "logger.h"
-#include "keys.h"
 #include "pmsm.h"
+#include "keys.h"
 
 typedef enum {
     MODE_SWITCH_IDLE,
@@ -21,9 +21,12 @@ typedef enum {
     MODE_SWITCH_COMPLETE
 } mode_switch_state_t;
 
+
 extern mode_switch_state_t switch_state;
 extern uint32_t switch_start_time;
+extern volatile bool mode_switch_pending;
 
+connection_mode_t auto_switch_init(void);
 void check_vbus_and_switch_mode(void);
 void check_connection(void);
 

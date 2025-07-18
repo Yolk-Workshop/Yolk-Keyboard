@@ -11,9 +11,13 @@
 #include "watchdog.h"
 #include "usbd_core.h"
 #include "kb_ble_api.h"
+#include "proximity_sensor.h"
+#include "keyboard_bms.h"
 
 extern bm70_handle_t g_bm70;
 extern volatile uint8_t ble_conn_flag;
+extern PCD_HandleTypeDef hpcd_USB_FS;
+extern keyboard_bms_t g_bms;
 
 // Constants for battery check and IWDG feeding
 #define BATTERY_CHECK_PERIOD 45000      // Check battery every minute
@@ -24,10 +28,16 @@ extern volatile uint8_t ble_conn_flag;
 volatile uint32_t last_activity_time = 0;
 volatile pm_state_t current_pm_state = PM_STATE_ACTIVE;
 volatile connection_mode_t g_connection_mode = CONNECTION_USB;
-static uint8_t battery_level = 100;
-static bool lpm_flag = false;
+
+volatile usb_pm_state_t usb_pm_state = USB_PM_ACTIVE;
+volatile bool usb_remote_wakeup_enabled = false;
+volatile uint32_t usb_suspend_time = 0;
+static volatile uint32_t usb_line_state_stable_time = 0;
+
+static volatile bool lpm_flag = false;
 static volatile bool lpm_backlight_off = false;
 static volatile bool lpm_backlight_restore = false;
+static volatile bool usb_wakeup_pending = false;
 
 // Debugging flag for power management events
 #ifdef DEBUG_POWER
@@ -40,6 +50,7 @@ extern volatile uint8_t startup_complete;
 extern void resetRows(void);
 extern keyboard_state_t kb_state;
 extern USBD_HandleTypeDef hUsbDeviceFS;
+extern volatile uint8_t usb_suspend_flag;
 extern bm70_handle_t g_bm70;
 extern effect_state_t g_effect;
 extern uint8_t pmsm_mode;
@@ -49,6 +60,10 @@ extern const uint16_t row_pins[KEY_ROWS];
 extern GPIO_TypeDef *const row_ports[KEY_ROWS];
 extern GPIO_TypeDef *const col_ports[KEY_COLS];
 extern const uint16_t col_pins[KEY_COLS];
+
+static uint8_t USB_GetLineState(void);
+static bool USB_ValidateConnection(void);
+static void PM_EnterStopMode(void);
 
 // Function to configure LPTIM for IWDG feeding in STOP mode
 static void PM_ConfigureLPTIM(void) {
@@ -140,19 +155,11 @@ void PM_Init(void) {
     last_activity_time = HAL_GetTick();
     current_pm_state = PM_STATE_ACTIVE;
 
-    // Check if USB is connected at startup
-    if ((VBUS_DETECT_GPIO_Port->IDR & VBUS_DETECT_Pin)) {  //XXX Implement Full Connection checking
-        g_connection_mode = CONNECTION_USB;
-        kb_state.output_mode = OUTPUT_USB;
-        LOG_INFO("Power management initialized in USB mode");
-    } else {
-        g_connection_mode = CONNECTION_BLE;
-        kb_state.output_mode = OUTPUT_BLE;
-        LOG_INFO("Power management initialized in BLE mode");
-    }
+    // Initialize USB power management state
+    usb_pm_state = USB_PM_ACTIVE;
+    usb_remote_wakeup_enabled = true; // Enable remote wake-up by default
+    usb_suspend_time = 0;
 
-    // Initialize battery level
-    g_bm70.hid_state.battery_level = PM_GetBatteryLevel();
     g_effect.config.lpm_backlight_off = false;
     g_effect.config.lpm_backlight_restore = false;
     pmsm_mode = 0;
@@ -163,7 +170,6 @@ void PM_Init(void) {
     // Initialize LPTIM for IWDG feeding in STOP mode
     PM_ConfigureLPTIM();
 
-    LOG_INFO("Power management initialized - Battery: %d%%", battery_level);
 }
 
 /**
@@ -171,53 +177,72 @@ void PM_Init(void) {
  * @retval None
  */
 static void PM_EnterStopMode(void) {
-    // Suspend USB if connected
+    // Handle USB suspension properly
     if (g_connection_mode == CONNECTION_USB) {
-    	USBD_Stop(&hUsbDeviceFS);
+        // Check if USB is already suspended by host
+        if (hpcd_USB_FS.Instance->CNTR & USB_CNTR_FSUSP) {
+            LOG_INFO("USB already suspended by host");
+        } else {
+            // Gracefully stop USB before entering STOP mode
+            USBD_Stop(&hUsbDeviceFS);
+            // Set suspend mode for USB peripheral
+            hpcd_USB_FS.Instance->CNTR |= USB_CNTR_FSUSP;
+            hpcd_USB_FS.Instance->CNTR |= USB_CNTR_LPMODE;
+        }
     }
 
     if(g_effect.config.lpm_backlight_off == false){
-    	Effects_EnterLPM(g_connection_mode == CONNECTION_USB);
-    	g_effect.config.lpm_backlight_off = true;
+        Effects_EnterLPM(g_connection_mode == CONNECTION_USB);
+        g_effect.config.lpm_backlight_off = true;
+        prox_enter_standby_mode();
+        touch_haptic_enter_lpm();
 
-    	uint32_t primask = __get_PRIMASK();
-    			__disable_irq();
-		// Configure STOPWUCK to use HSI16 for faster wakeup
-		RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_STOPWUCK) | RCC_CFGR_STOPWUCK;
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
 
-		// Configure wake-up from STOP mode
-		PM_ConfigureKeyEXTI(true);
+        // Enhanced USB handling for STOP mode
+        if (g_connection_mode == CONNECTION_USB) {
+            hpcd_USB_FS.Instance->CNTR |= USB_CNTR_FSUSP;
+            hpcd_USB_FS.Instance->CNTR |= USB_CNTR_LPMODE;
+        }
 
-		NVIC->ICPR[0] = 0xFFFFFFFF;
-		EXTI->PR = 0xFFFFFFFF;
+        // Configure STOPWUCK to use HSI16 for faster wakeup
+        RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_STOPWUCK) | RCC_CFGR_STOPWUCK;
 
-		// Clear LPUART flags and flush RX buffer
-		LPUART1->ICR = USART_ICR_WUCF | USART_ICR_IDLECF | USART_ICR_ORECF |
-					   USART_ICR_NECF | USART_ICR_FECF | USART_ICR_PECF;
+        // Configure wake-up from STOP mode
+        PM_ConfigureKeyEXTI(true);
 
-		// Read and discard any pending LPUART data
-		while (LPUART1->ISR & USART_ISR_RXNE) {
-			volatile uint8_t dummy = LPUART1->RDR;
-			(void)dummy;
-		}
+        NVIC->ICPR[0] = 0xFFFFFFFF;
+        EXTI->PR = 0xFFFFFFFF;
 
-		// Calculate timer period for IWDG feeding (LSI/128)
-		uint32_t lptim_period = (LSI_CLOCK_FREQ / 128) * IWDG_FEED_PERIOD_MS / 1000;
-		if (lptim_period > 0xFFFF) lptim_period = 0xFFFF;
+        // Clear LPUART flags and flush RX buffer
+        LPUART1->ICR = USART_ICR_WUCF | USART_ICR_IDLECF | USART_ICR_ORECF |
+                       USART_ICR_NECF | USART_ICR_FECF | USART_ICR_PECF;
 
-		// Start LPTIM for periodic IWDG feeding
-		LPTIM1->ICR = LPTIM_ICR_ARRMCF;  // Clear any pending interrupts
-		LPTIM1->IER |= LPTIM_IER_ARRMIE; // Enable auto-reload match interrupt
-		LPTIM1->ARR = lptim_period;      // Set auto-reload value
-		LPTIM1->CR |= LPTIM_CR_CNTSTRT;  // Start counter
+        // Read and discard any pending LPUART data
+        while (LPUART1->ISR & USART_ISR_RXNE) {
+            volatile uint8_t dummy = LPUART1->RDR;
+            (void)dummy;
+        }
 
-		// Stop TIM3 (scanning timer)
-		TIM3->CR1 &= ~TIM_CR1_CEN;
+        // Calculate timer period for IWDG feeding (LSI/128)
+        uint32_t lptim_period = (LSI_CLOCK_FREQ / 128) * IWDG_FEED_PERIOD_MS / 1000;
+        if (lptim_period > 0xFFFF) lptim_period = 0xFFFF;
 
-		// Disable systick interrupt during STOP
-		SysTick->CTRL &= ~SysTick_CTRL_TICKINT_Msk;
-		__set_PRIMASK(primask);
+        // Start LPTIM for periodic IWDG feeding
+        LPTIM1->ICR = LPTIM_ICR_ARRMCF;
+        LPTIM1->IER |= LPTIM_IER_ARRMIE;
+        LPTIM1->ARR = lptim_period;
+        LPTIM1->CR |= LPTIM_CR_CNTSTRT;
+
+        // Stop TIM3 (scanning timer)
+        TIM3->CR1 &= ~TIM_CR1_CEN;
+
+        // Disable systick interrupt during STOP
+        SysTick->CTRL &= ~SysTick_CTRL_TICKINT_Msk;
+        __set_PRIMASK(primask);
     }
+
     // Enter STOP mode with regulator in main mode
     PWR->CR = (PWR->CR & ~PWR_CR_LPSDSR) | PWR_CR_CWUF;
     SCB->SCR |= SCB_SCR_SLEEPDEEP_Msk;
@@ -230,9 +255,6 @@ static void PM_EnterStopMode(void) {
     // Re-enable systick
     if(lpm_backlight_off == false) SysTick->CTRL |= SysTick_CTRL_TICKINT_Msk;
 }
-
-
-
 
 /**
  * @brief Handle state transitions
@@ -284,18 +306,20 @@ void PM_HandleWakeup(void) {
     #ifdef DEBUG_POWER
     dbg_pm_events++;
     #endif
-    uint32_t primask = __get_PRIMASK();
-	__disable_irq();
 
-	WDG_Refresh();
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    WDG_Refresh();
+
     // Record activity to reset timeouts
     last_activity_time = HAL_GetTick();
 
     // Set scan flag for matrix scanning
     scan_flag = 1;
     if (g_connection_mode == CONNECTION_BLE && g_bm70.initialized) {
-		lpm_flag = true;
-	}
+        lpm_flag = true;
+    }
 
     if (current_pm_state == PM_STATE_STOP) {
         current_pm_state = PM_STATE_ACTIVE;
@@ -304,21 +328,30 @@ void PM_HandleWakeup(void) {
         LPTIM1->IER &= ~LPTIM_IER_ARRMIE;
 
         // Restart system clock to PLL (32 MHz)
-		SystemClock_Config();
+        SystemClock_Config();
 
-		// Restart TIM3 (scanning timer)
-		TIM3->CR1 |= TIM_CR1_CEN;
+        // Restart TIM3 (scanning timer)
+        TIM3->CR1 |= TIM_CR1_CEN;
 
-		//Flag to enable backlight
-		g_effect.config.lpm_backlight_off = false;
-		g_effect.config.lpm_backlight_restore = true;
-		// Resume USB if connected
-		if (g_connection_mode == CONNECTION_USB) {
-			USBD_Start(&hUsbDeviceFS);
-		}
-		// Disable EXTI for normal operation
-		PM_ConfigureKeyEXTI(false);
+        // Flag to enable backlight
+        g_effect.config.lpm_backlight_off = false;
+        g_effect.config.lpm_backlight_restore = true;
+
+        // For USB, just check line state and set flag - defer processing to main loop
+        if (g_connection_mode == CONNECTION_USB) {
+            uint8_t line_state = USB_GetLineState();
+            if (line_state == 2 || line_state == 1) { // J-state or K-state = host likely active
+                usb_wakeup_pending = true; // Set flag for main loop processing
+            }
+
+            // Always restart USB - main loop will handle remote wakeup if needed
+            USBD_Start(&hUsbDeviceFS);
+        }
+        // Disable EXTI for normal operation
+        PM_ConfigureKeyEXTI(false);
+
     }
+
     __set_PRIMASK(primask);
 }
 
@@ -328,14 +361,24 @@ void PM_HandleWakeup(void) {
  * @retval None
  */
 void PM_Update(void) {
-    static uint32_t last_battery_check = 0;
     uint32_t current_time = HAL_GetTick();
 
-    // Check battery level periodically
-    if (current_time - last_battery_check > BATTERY_CHECK_PERIOD) {
-        battery_level = PM_GetBatteryLevel();
-        last_battery_check = current_time;
+    if(usb_wakeup_pending){
+        USB_TriggerRemoteWakeup();  // This calls the function
+        usb_wakeup_pending = false; // This clears the flag
     }
+
+    // Handle USB suspend flag
+	if (usb_suspend_flag && g_connection_mode == CONNECTION_USB
+			&& !usb_wakeup_pending) {
+		// Host has suspended us, we can enter deeper sleep if no activity
+		uint32_t suspend_duration = current_time - usb_suspend_time;
+		if (suspend_duration > 5000) { // 5 seconds after USB suspend
+			LOG_INFO("USB suspended for 5s - entering system STOP mode");
+			PM_EnterState(PM_STATE_STOP);
+		}
+		usb_suspend_flag = 0; // Clear flag
+	}
 
     // Calculate idle time
     uint32_t idle_time = current_time - last_activity_time;
@@ -343,13 +386,23 @@ void PM_Update(void) {
     // State transition logic based on idle time
     if (idle_time > PM_IDLE_TIMEOUT) {
         if (current_pm_state == PM_STATE_ACTIVE) {
-            PM_EnterState(PM_STATE_STOP);
+            // Check if USB allows entering STOP mode
+            if (g_connection_mode == CONNECTION_USB && !USB_IsHostSuspended()) {
+
+            } else {
+                PM_EnterState(PM_STATE_STOP);
+            }
         }
     }
+
+
 
     if(g_effect.config.lpm_backlight_off == false
     		&& g_effect.config.lpm_backlight_restore == true){
     		if((Effects_ExitLPM(g_connection_mode == CONNECTION_USB)) == EFFECT_COMPLETE){
+    			prox_enter_deep_sleep();
+    			touch_haptic_wakeup_from_lpm();
+    			system_wake_from_lpm();
     			g_effect.config.lpm_backlight_restore = false;
     		}
     	}
@@ -379,6 +432,7 @@ void PM_Update(void) {
         WDG_Refresh();
     }
 }
+
 /**
  * @brief Configure key EXTI for wakeup
  * @param enable Enable or disable EXTI for keys
@@ -426,6 +480,21 @@ void PM_ConfigureKeyEXTI(bool enable) {
             port->ODR &= ~pin;
         }
 
+        // Configure VBUS_DETECT (GPIOD Pin 8) for EXTI wake-up
+        GPIOD->MODER &= ~(3UL << (8 * 2)); // Input mode
+        GPIOD->PUPDR &= ~(3UL << (8 * 2));
+        GPIOD->PUPDR |= (1UL << (8 * 2));  // Pull-up
+
+        // Configure SYSCFG for EXTI8 -> GPIOD (value = 3)
+        SYSCFG->EXTICR[2] &= ~(0xF << 0);  // EXTI8 is in EXTICR[2] bits [3:0]
+        SYSCFG->EXTICR[2] |= (0x3 << 0);   // 3 = GPIOD
+
+        // Configure EXTI8 for both edges
+        EXTI->IMR |= EXTI_IMR_IM8;   // Enable interrupt
+        EXTI->FTSR |= EXTI_FTSR_TR8; // Falling edge (VBUS removed)
+        EXTI->RTSR |= EXTI_RTSR_TR8; // Rising edge (VBUS applied)
+        EXTI->PR = EXTI_PR_PR8;      // Clear any pending
+
         // Wait for signals to stabilize
         delay_us(100);
 
@@ -435,6 +504,17 @@ void PM_ConfigureKeyEXTI(bool enable) {
     } else {
         // Disable EXTI first
         EXTI_Rows_Disable();
+
+        // Disable VBUS EXTI
+        EXTI->IMR &= ~EXTI_IMR_IM8;   // Disable interrupt
+        EXTI->FTSR &= ~EXTI_FTSR_TR8; // Disable falling edge
+        EXTI->RTSR &= ~EXTI_RTSR_TR8; // Disable rising edge
+        EXTI->PR = EXTI_PR_PR8;       // Clear any pending
+
+        // Configure VBUS back to normal GPIO input
+        GPIOD->MODER &= ~(3UL << (8 * 2)); // Input mode
+        GPIOD->PUPDR &= ~(3UL << (8 * 2));
+        GPIOD->PUPDR |= (1UL << (8 * 2));  // Pull-up (same as before)
 
         // Configure rows back to outputs
         for (uint8_t row = 0; row < KEY_ROWS; row++) {
@@ -475,7 +555,6 @@ void PM_ConfigureKeyEXTI(bool enable) {
     }
 }
 
-
 /**
  * @brief Set the connection mode (USB or BLE)
  * @param mode The connection mode to set
@@ -490,40 +569,107 @@ void PM_SetConnectionMode(connection_mode_t mode) {
 }
 
 /**
- * @brief Get current battery level
- * @retval Battery level percentage (0-100)
+ * @brief Trigger USB Remote Wake-up
  */
-uint8_t PM_GetBatteryLevel(void) {
-    // Simplified implementation - just return stored value
-    return battery_level;
+void USB_TriggerRemoteWakeup(void) {
+    if (!USB_IsHostSuspended() || !usb_remote_wakeup_enabled) {
+        return;
+    }
+
+    LOG_INFO("USB: Triggering remote wake-up");
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    // Generate resume signal (hold for 10ms)
+    hpcd_USB_FS.Instance->CNTR &= ~USB_CNTR_FSUSP; // Exit suspend
+    hpcd_USB_FS.Instance->CNTR |= USB_CNTR_RESUME; // Start resume signal
+
+    __set_PRIMASK(primask);
+
+    // Wait 10ms for resume signal
+    HAL_Delay(10);
+
+    __disable_irq();
+    // End resume signaling
+    hpcd_USB_FS.Instance->CNTR &= ~USB_CNTR_RESUME;
+    hpcd_USB_FS.Instance->CNTR &= ~USB_CNTR_LPMODE;
+
+    usb_pm_state = USB_PM_ACTIVE;
+    __set_PRIMASK(primask);
+
+    LOG_INFO("USB: Remote wake-up signal sent");
 }
 
+/**
+ * @brief Get current USB line state
+ */
+static uint8_t USB_GetLineState(void) {
+    uint16_t fnr = hpcd_USB_FS.Instance->FNR;
+    uint8_t dp = (fnr & USB_FNR_RXDP) ? 1 : 0;
+    uint8_t dm = (fnr & USB_FNR_RXDM) ? 1 : 0;
+    return (dp << 1) | dm;  // Returns: 0=SE0, 1=K, 2=J, 3=SE1
+}
 
 /**
- * @brief System clock configuration
- * @retval None
+ * @brief Validate USB connection state with line state checking
  */
-__weak void SystemClock_Config(void) {
-    // Enable HSE
-    RCC->CR |= RCC_CR_HSEON;
-    while(!(RCC->CR & RCC_CR_HSERDY));
+static bool USB_ValidateConnection(void) {
+    uint8_t line_state = USB_GetLineState();
+    uint32_t current_time = HAL_GetTick();
 
-    // Configure PLL (HSE as source, PLLMUL x8, PLLDIV /3)
-    RCC->CFGR &= ~(RCC_CFGR_PLLSRC | RCC_CFGR_PLLMUL | RCC_CFGR_PLLDIV);
-    RCC->CFGR |= RCC_CFGR_PLLSRC_HSE | RCC_CFGR_PLLMUL8 | RCC_CFGR_PLLDIV3;
+    // Check for stable line state (debounce for 10ms)
+    static uint8_t last_line_state = 2; // Start assuming J-state
+    if (line_state != last_line_state) {
+        last_line_state = line_state;
+        usb_line_state_stable_time = current_time;
+        return false; // State changing, not stable
+    }
 
-    // Enable PLL
-    RCC->CR |= RCC_CR_PLLON;
-    while(!(RCC->CR & RCC_CR_PLLRDY));
+    // Require 10ms stable state
+    if ((current_time - usb_line_state_stable_time) < 10) {
+        return false;
+    }
 
-    // Set Flash latency
-    FLASH->ACR |= FLASH_ACR_LATENCY;
+    switch (line_state) {
+        case 2: // J-state (D+=1, D-=0) - Normal active
+            return true;
+        case 0: // SE0 (D+=0, D-=0) - Suspended/Reset/Disconnected
+            return false;
+        case 1: // K-state (D+=0, D-=1) - Resume signaling or Low Speed device
+            return true; // Treat as active during resume
+        case 3: // SE1 (D+=1, D-=1) - Invalid state
+        default:
+            return false;
+    }
+}
 
-    // Select PLL as system clock
-    RCC->CFGR &= ~RCC_CFGR_SW;
-    RCC->CFGR |= RCC_CFGR_SW_PLL;
-    while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL);
+/**
+ * @brief Check if USB host is suspended
+ */
+bool USB_IsHostSuspended(void) {
+    // Quick check of software/hardware flags first
+    if (usb_pm_state == USB_PM_SUSPENDED || (hpcd_USB_FS.Instance->CNTR & USB_CNTR_FSUSP)) {
+        return true;
+    }
+    // Validate actual connection state
+    return !USB_ValidateConnection();
+}
 
-    // Update SystemCoreClock variable
-    SystemCoreClock = 32000000;
+/**
+ * @brief Check and wake up host if needed
+ */
+void USB_CheckAndWakeupHost(void) {
+    if (g_connection_mode != CONNECTION_USB) {
+        return;
+    }
+
+    // Check if host is suspended and we have activity
+    if (USB_IsHostSuspended()) {
+        // Check if enough time has passed since suspend (avoid immediate wake-up)
+        uint32_t suspend_duration = HAL_GetTick() - usb_suspend_time;
+        if (suspend_duration > 100) { // 100ms minimum suspend time
+            USB_TriggerRemoteWakeup();
+        }
+    }
 }

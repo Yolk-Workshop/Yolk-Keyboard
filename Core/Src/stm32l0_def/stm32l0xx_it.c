@@ -4,7 +4,12 @@
 #include "stm32l0xx_it.h"
 #include "pmsm.h"
 #include "logger.h"
+#include "proximity_sensor.h"
+#include "touch_slider.h"
+#include "auto_switch.h"
 
+
+//External Variables and Structs
 extern PCD_HandleTypeDef hpcd_USB_FS;
 extern TIM_HandleTypeDef htim3;
 extern DMA_HandleTypeDef hdma_usart2_tx;
@@ -16,6 +21,8 @@ extern volatile pm_state_t current_pm_state;
 extern keyboard_state_t kb_state;
 extern volatile bool bm7x_timer_flag;
 extern volatile uint8_t startup_complete;
+extern volatile bool touch_interrupt_flag;
+extern volatile bool mode_switch_pending;
 
 /******************************************************************************/
 /*           Cortex-M0+ Processor Interruption and Exception Handlers          */
@@ -77,9 +84,16 @@ void SysTick_Handler(void)
  * @brief This function handles EXTI line 0 and line 1 interrupts.
  * Note: Only EXTI1 is used for R0
  */
-void EXTI0_1_IRQHandler(void)
-{
-    // Check for EXTI1 (R0)
+void EXTI0_1_IRQHandler(void) {
+    // Check for EXTI0 (TOUCH_INT_Pin)
+    if (EXTI->PR & EXTI_PR_PR0) {
+        // Clear the flag
+        EXTI->PR = EXTI_PR_PR0;
+        // Set flag for main loop processing
+        touch_interrupt_flag = true;
+    }
+
+    // Check for EXTI1 (R0) - existing code
     if (EXTI->PR & EXTI_PR_PR1) {
         // Clear the flag
         EXTI->PR = EXTI_PR_PR1;
@@ -111,12 +125,17 @@ void EXTI2_3_IRQHandler(void)
  */
 void EXTI4_15_IRQHandler(void)
 {
-    uint32_t pending = EXTI->PR & (EXTI_PR_PR4 | EXTI_PR_PR5 | EXTI_PR_PR6);
+    uint32_t pending = EXTI->PR & (EXTI_PR_PR4 | EXTI_PR_PR5 | EXTI_PR_PR6 | EXTI_PR_PR9);
 
-    if (pending) {
+    if(EXTI->PR & EXTI_PR_PR8) {
+        EXTI->PR = EXTI_PR_PR8;
+        mode_switch_pending = true;
+        return;
+    }
+
+    if (pending && (current_pm_state == PM_STATE_STOP)) {
         // Clear the pending flags
         EXTI->PR = pending;
-
         // Handle the interrupt (we don't need to know which row)
         PM_HandleWakeup();
     }

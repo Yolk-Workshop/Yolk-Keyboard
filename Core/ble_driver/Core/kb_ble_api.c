@@ -10,6 +10,7 @@
 #include "kb_ble_api.h"
 #include "logger.h"
 #include "main.h"
+#include "keyboard_bms.h"
 
 typedef enum {
     BLE_CHECK_ACTIVE_MODE = 0,     // Normal active operation
@@ -19,6 +20,7 @@ typedef enum {
 
 // External keyboard state
 extern keyboard_state_t kb_state;
+extern keyboard_bms_t g_bms;
 
 // BM70 handle
 bm70_handle_t g_bm70;
@@ -572,8 +574,8 @@ void ble_periodic_status_check(void) {
    // Update battery level periodically when connected
    if (ble_conn_flag && (current_time - last_battery_update > battery_interval)) {
    	static uint8_t last_sent_level = 0xFF;
-   	//TODO: Implement actual battery read for update
-   	g_bm70.hid_state.battery_level = 85;
+
+   	g_bm70.hid_state.battery_level = keyboard_bms_get_soc(&g_bms);
 
    	if(g_bm70.hid_state.battery_level > 0x64) {
    		g_bm70.hid_state.battery_level = 0x64;

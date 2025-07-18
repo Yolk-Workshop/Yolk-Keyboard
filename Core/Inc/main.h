@@ -25,6 +25,8 @@ extern "C" {
 #include "auto_switch.h"
 #include "backlight.h"
 #include "effects.h"
+#include "proximity_sensor.h"
+#include "touch_slider.h"
 
 #include "logger.h"
 #include "usb_device.h"
@@ -49,6 +51,7 @@ extern I2C_HandleTypeDef hi2c2;
 
 /* Keyboard State */
 extern keyboard_state_t kb_state;
+
 
 /* Exported Constants ------------------------------------------------------*/
 /* Matrix Dimensions */

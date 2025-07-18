@@ -165,9 +165,6 @@ void sendUSBReport(void)
 	static consumer_report_t last_consumer_report = { 0 };
 	uint32_t current_time = getMicroseconds();
 
-	// Debug logging
-	//LOG_DEBUG("Report Transmission:\n");
-	// LOG_DEBUG("Key Count: %d\n", kb_state.key_count);
 	if (kb_state.key_count <= 6) {
 		if (memcmp(&kb_state.boot_report, &last_boot_report,
 				sizeof(boot_keyboard_report_t)) != 0) {
@@ -182,11 +179,6 @@ void sendUSBReport(void)
 				memcpy(&last_boot_report, &kb_state.boot_report,
 						sizeof(boot_keyboard_report_t));
 
-				// Additional debug logging
-				LOG_DEBUG("Boot Report Sent:\n");
-				LOG_DEBUG("Modifiers: 0x%02X\n",
-						kb_state.boot_report.modifiers);
-				LOG_DEBUG("Key: 0x%02X", kb_state.boot_report.keys[0]);
 			}
 			else {
 				LOG_DEBUG("Boot Report Transmission Failed\n");
@@ -207,8 +199,6 @@ void sendUSBReport(void)
 				memcpy(&last_nkro_report, &kb_state.nkro_report,
 						sizeof(nkro_keyboard_report_t));
 
-				// Additional debug logging
-				LOG_DEBUG("NKRO Report Sent\n");
 			}
 			else {
 				LOG_DEBUG("NKRO Report Transmission Failed\n");
@@ -229,10 +219,6 @@ void sendUSBReport(void)
 			memcpy(&last_consumer_report, &kb_state.consumer_report,
 					sizeof(consumer_report_t));
 
-			// Additional debug logging
-			LOG_DEBUG("Consumer Report Sent: 0x%X%X",
-					kb_state.consumer_report.buttons[0],
-					kb_state.consumer_report.buttons[1]);
 		}
 		else {
 			LOG_DEBUG("Consumer Report Transmission Failed\n");

@@ -41,6 +41,10 @@ static bool isPhantomKey(uint8_t row, uint8_t col, uint32_t current_time, bool p
 static void handleKeyPress(uint8_t keycode);
 static void handleKeyRelease(uint8_t keycode);
 
+volatile bool slider_volume_pending = false;
+static volatile uint8_t slider_volume_value = 0;
+static volatile uint32_t slider_volume_timestamp = 0;
+
 // Keymaps
 keymap_t base_keymap = {
 
@@ -619,6 +623,55 @@ static bool isPhantomKey(uint8_t row, uint8_t col, uint32_t current_time, bool p
     }
 
     return false;
+}
+
+void send_hid_volume_code(uint8_t value) {
+    extern volatile connection_mode_t g_connection_mode;
+
+    if (value == 0) return;
+
+    // Set the volume immediately for slider
+    if (g_connection_mode == CONNECTION_BLE) {
+        uint16_t usage_code = (value == 1) ? 0x00E9 : 0x00EA; // Volume Up/Down
+        kb_state.consumer_report.buttons[0] = usage_code & 0xFF;
+        kb_state.consumer_report.buttons[1] = (usage_code >> 8) & 0xFF;
+    } else {
+        uint8_t button_bit = (value == 1) ? 0x20 : 0x10; // VOLUP : VOLDOWN
+        kb_state.consumer_report.buttons[0] = button_bit;
+        kb_state.consumer_report.buttons[1] = 0;
+    }
+
+    // Mark for slider processing
+    slider_volume_pending = true;
+    slider_volume_value = value;
+    slider_volume_timestamp = HAL_GetTick();
+}
+
+// Clear volume report after sending
+void clear_hid_volume_code(void) {
+    // Clear after a delay to ensure USB transmission
+    slider_volume_pending = false;
+    kb_state.consumer_report.buttons[0] = 0;
+    kb_state.consumer_report.buttons[1] = 0;
+    //LOG_DEBUG("VOL: Clear");
+}
+
+void process_slider_volume(void) {
+    static uint32_t last_clear_time = 0;
+    const uint32_t VOLUME_CLEAR_DELAY = 10;
+
+    if(config_ui_is_active())return;
+
+    if (slider_volume_pending) {
+        uint32_t current_time = HAL_GetTick();
+
+        // Auto-clear after delay
+        if ((current_time - slider_volume_timestamp) >= VOLUME_CLEAR_DELAY) {
+            clear_hid_volume_code();
+            reportArbiter();
+            last_clear_time = current_time;
+        }
+    }
 }
 
 void processKey(uint8_t row, uint8_t col, bool pressed)

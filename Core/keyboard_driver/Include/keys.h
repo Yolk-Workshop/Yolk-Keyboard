@@ -90,6 +90,14 @@ typedef enum {
     OUTPUT_BLE,
 } output_mode_t;
 
+/**
+* @brief Connection mode
+*/
+typedef enum {
+    CONNECTION_USB = 0, /*!< USB connection mode */
+    CONNECTION_BLE      /*!< Bluetooth Low Energy connection mode */
+} connection_mode_t;
+
 // Last report timestamps
 typedef struct {
     uint32_t ble_last_report;
@@ -123,6 +131,7 @@ extern keyboard_state_t kb_state;
 extern keystate_t key_states[KEY_ROWS][KEY_COLS];
 extern keymap_t layers[KEY_LAYERS];
 extern ble_hid_report_t ble_report;
+extern volatile bool slider_volume_pending;
 
 // Function Prototypes
 keystate_t handleIdle(uint8_t row, uint8_t col, bool col_pressed, uint32_t current_time);
@@ -139,5 +148,9 @@ bool isModifier(uint8_t keycode);
 void clearReport(void);
 void resetKeyboardState(void);
 void check_ble_key_functions(void);
+
+void clear_hid_volume_code(void);
+void send_hid_volume_code(uint8_t value);
+void process_slider_volume(void);
 
 #endif /* INC_KEYS_H_ */
